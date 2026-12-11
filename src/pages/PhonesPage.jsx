@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   collection, query, getDocs, addDoc, updateDoc,
   deleteDoc, doc, serverTimestamp, where,
@@ -29,6 +29,17 @@ import { exportToCSV, formatExportDate } from '../utils/exportCSV';
 import {
   BRANDS, CONDITIONS, PHONE_STATUSES, CURRENCIES, STORAGE_OPTIONS, RAM_OPTIONS,
 } from '../utils/constants';
+
+// Model bo'yicha guruhlash: "14 Pro" va "14pro" bitta model hisoblanadi
+const getModelKey = (p) =>
+  [p.brand, p.model, p.ram]
+    .map((v) => String(v || '').toLowerCase().replace(/\s+/g, ''))
+    .join('|');
+
+const getModelLabel = (p) =>
+  `${p.brand || ''} ${p.model || ''}${p.ram ? ` (${p.ram})` : ''}`.trim() || "Noma'lum";
+
+const MODEL_CHIPS_LIMIT = 16;
 
 const schema = z.object({
   brand: z.string().min(1, 'Brand tanlang'),
@@ -95,6 +106,8 @@ const PhonesPage = () => {
   const [filterBrand, setFilterBrand] = useState('');
   const [filterStatus, setFilterStatus] = useState('');
   const [filterCondition, setFilterCondition] = useState('');
+  const [filterModel, setFilterModel] = useState('');
+  const [showAllModels, setShowAllModels] = useState(false);
 
   const {
     register, handleSubmit, reset, formState: { errors }, setValue, watch,
@@ -182,8 +195,8 @@ const PhonesPage = () => {
     fetchSuppliers();
   }, [fetchPhones, fetchSuppliers]);
 
-  // Filter & search
-  const filtered = phones.filter((p) => {
+  // Filter & search (model filtridan tashqari hamma filtrlar)
+  const baseFiltered = useMemo(() => phones.filter((p) => {
     const q = search.toLowerCase();
     const matchSearch = !q || [p.brand, p.model, p.imei, p.imei2, p.supplierName].some(
       (f) => f?.toLowerCase().includes(q)
@@ -193,7 +206,31 @@ const PhonesPage = () => {
     const matchCondition = !filterCondition || p.condition === filterCondition;
     const matchArchived = showArchived ? p.isArchived === true : !p.isArchived;
     return !p.isDeleted && matchSearch && matchBrand && matchStatus && matchCondition && matchArchived;
-  });
+  }), [phones, search, filterBrand, filterStatus, filterCondition, showArchived]);
+
+  // Modellar bo'yicha xulosa
+  const modelSummary = useMemo(() => {
+    const groups = {};
+    baseFiltered.forEach((p) => {
+      const key = getModelKey(p);
+      if (!groups[key]) {
+        groups[key] = { key, name: getModelLabel(p), count: 0, totalUSD: 0 };
+      }
+      groups[key].count += 1;
+      groups[key].totalUSD += p.purchasePriceUSD || 0;
+    });
+    return Object.values(groups).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  }, [baseFiltered]);
+
+  const filtered = useMemo(
+    () => (filterModel ? baseFiltered.filter((p) => getModelKey(p) === filterModel) : baseFiltered),
+    [baseFiltered, filterModel]
+  );
+
+  const selectModel = (key) => {
+    setFilterModel((prev) => (prev === key ? '' : key));
+    setCurrentPage(1);
+  };
 
   const totalPurchasePriceUSD = filtered.reduce((sum, p) => sum + (p.purchasePriceUSD || 0), 0);
   const totalPurchasePriceUZS = filtered.reduce((sum, p) => sum + (p.purchasePriceUZS || 0), 0);
@@ -533,7 +570,7 @@ const PhonesPage = () => {
             <span className="hidden sm:inline">Excel yuklab olish</span>
           </button>
           <button
-            onClick={() => setShowArchived(!showArchived)}
+            onClick={() => { setShowArchived(!showArchived); setFilterModel(''); setCurrentPage(1); }}
             className={`flex items-center gap-2 px-3 py-2 rounded-lg text-sm font-medium transition-colors ${
               showArchived 
                 ? 'bg-orange-100 text-orange-700 hover:bg-orange-200 dark:bg-orange-900/30 dark:text-orange-400' 
@@ -572,7 +609,7 @@ const PhonesPage = () => {
               className="input pl-9"
             />
           </div>
-          <select value={filterBrand} onChange={(e) => { setFilterBrand(e.target.value); setCurrentPage(1); }} className="input w-full sm:w-36">
+          <select value={filterBrand} onChange={(e) => { setFilterBrand(e.target.value); setFilterModel(''); setCurrentPage(1); }} className="input w-full sm:w-36">
             <option value="">Barcha brand</option>
             {brands.map((b) => <option key={b} value={b}>{b}</option>)}
           </select>
@@ -584,8 +621,75 @@ const PhonesPage = () => {
             <option value="">Barcha holat</option>
             {CONDITIONS.map((c) => <option key={c} value={c}>{c}</option>)}
           </select>
+          <select value={filterModel} onChange={(e) => { setFilterModel(e.target.value); setCurrentPage(1); }} className="input w-full sm:w-44">
+            <option value="">Barcha model</option>
+            {[...modelSummary].sort((a, b) => a.name.localeCompare(b.name)).map((m) => (
+              <option key={m.key} value={m.key}>{m.name} ({m.count})</option>
+            ))}
+          </select>
         </div>
       </div>
+
+      {/* Modellar bo'yicha xulosa */}
+      {modelSummary.length > 0 && (
+        <div className="card p-4 space-y-2.5 border-l-4 border-primary-500">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <div className="flex items-center gap-2">
+              <Smartphone className="w-4 h-4 text-primary-500" />
+              <h3 className="text-sm font-bold text-dark-900 dark:text-white">
+                {showArchived ? 'Arxivdagi modellar' : 'Sotuvdagi modellar'}
+              </h3>
+              <span className="text-xs px-2 py-0.5 rounded-full bg-dark-100 dark:bg-dark-700 text-dark-500 font-medium">
+                {modelSummary.length} xil model · {baseFiltered.length} ta
+              </span>
+            </div>
+            {filterModel && (
+              <button
+                onClick={() => { setFilterModel(''); setCurrentPage(1); }}
+                className="text-xs text-primary-500 hover:underline flex items-center gap-1 font-medium"
+              >
+                Model filtrini tozalash <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap gap-2 pt-1">
+            {(showAllModels ? modelSummary : modelSummary.slice(0, MODEL_CHIPS_LIMIT)).map((m) => {
+              const isSelected = filterModel === m.key;
+              return (
+                <button
+                  key={m.key}
+                  onClick={() => selectModel(m.key)}
+                  className={`text-xs px-2.5 py-1.5 rounded-lg border transition-all flex items-center gap-1.5 ${
+                    isSelected
+                      ? 'bg-primary-600 text-white border-primary-600 shadow-sm'
+                      : 'bg-dark-50 dark:bg-dark-700/60 border-dark-200 dark:border-dark-600 hover:border-primary-500/50 text-dark-800 dark:text-dark-200'
+                  }`}
+                  title={`Tannarx: ${formatUSD(m.totalUSD)} — faqat shu modelni ko'rish uchun bosing`}
+                >
+                  <span className="font-medium truncate max-w-[180px]">{m.name}</span>
+                  <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-bold ${
+                    isSelected ? 'bg-white/20 text-white' : 'bg-primary-100 dark:bg-primary-900/40 text-primary-600 dark:text-primary-300'
+                  }`}>
+                    {m.count} ta
+                  </span>
+                  <span className={`text-[10px] ${isSelected ? 'text-white/80' : 'text-dark-400'}`}>
+                    {formatUSD(m.totalUSD)}
+                  </span>
+                </button>
+              );
+            })}
+            {modelSummary.length > MODEL_CHIPS_LIMIT && (
+              <button
+                onClick={() => setShowAllModels((v) => !v)}
+                className="text-xs px-2.5 py-1.5 rounded-lg text-primary-500 hover:underline font-medium"
+              >
+                {showAllModels ? 'Kamroq ko\'rsatish' : `Yana ${modelSummary.length - MODEL_CHIPS_LIMIT} ta model`}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Stats Bar */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">

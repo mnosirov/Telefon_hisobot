@@ -617,8 +617,9 @@ const PhonesPage = () => {
         <div className="flex items-center gap-2">
           <button
             onClick={() => exportToCSV(
-              filtered,
+              sorted.map((p, i) => ({ ...p, _rowNo: i + 1 })),
               [
+                { key: '_rowNo', label: '№' },
                 { key: 'brand', label: 'Brand' },
                 { key: 'model', label: 'Model' },
                 { key: 'imei', label: 'IMEI 1' },
@@ -875,7 +876,7 @@ const PhonesPage = () => {
               <p>Telefon topilmadi</p>
             </div>
           ) : (
-            paginated.map((phone) => (
+            paginated.map((phone, idx) => (
               <div key={phone.id} className="card p-4 space-y-4">
                 <div className="flex items-start gap-3">
                   {phone.imageUrls?.[0] ? (
@@ -888,6 +889,7 @@ const PhonesPage = () => {
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center justify-between mb-1">
                       <h3 className="font-bold text-dark-900 dark:text-white truncate">
+                        <span className="text-dark-400 font-mono text-sm mr-1.5">{(currentPage - 1) * ITEMS_PER_PAGE + idx + 1}.</span>
                         {phone.brand} {phone.model}
                       </h3>
                       <span className={getStatusBadge(phone.status)}>{phone.status}</span>
@@ -955,6 +957,7 @@ const PhonesPage = () => {
             <table className="w-full">
               <thead className="bg-dark-50 dark:bg-dark-700/50">
                 <tr>
+                  <th className="table-header w-12 text-center">№</th>
                   <th className="table-header">
                     <button onClick={() => toggleSort('brand')} className="flex items-center gap-1">
                       Brand/Model <SortIcon field="brand" />
@@ -979,14 +982,17 @@ const PhonesPage = () => {
               <tbody>
                 {paginated.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="text-center py-12 text-dark-400">
+                    <td colSpan={8} className="text-center py-12 text-dark-400">
                       <Smartphone className="w-12 h-12 mx-auto mb-2 opacity-30" />
                       <p>Telefon topilmadi</p>
                     </td>
                   </tr>
                 ) : (
-                  paginated.map((phone) => (
+                  paginated.map((phone, idx) => (
                     <tr key={phone.id} className="table-row">
+                      <td className="table-cell text-center font-mono text-sm text-dark-400">
+                        {(currentPage - 1) * ITEMS_PER_PAGE + idx + 1}
+                      </td>
                       <td className="table-cell">
                         <div className="flex items-center gap-3">
                           {phone.imageUrls?.[0] ? (

@@ -20,6 +20,7 @@ import {
   Plus, Search, Filter, Edit2, Trash2, Eye,
   Smartphone, Upload, X, SortAsc, SortDesc, Download,
   Archive, ArchiveRestore, DollarSign, TrendingUp, Users, RotateCcw,
+  ChevronLeft, ChevronRight, Calendar,
 } from 'lucide-react';
 import {
   formatUZS, formatUSD, getStatusBadge, getConditionBadge,
@@ -40,6 +41,38 @@ const getModelLabel = (p) =>
   `${p.brand || ''} ${p.model || ''}${p.ram ? ` (${p.ram})` : ''}`.trim() || "Noma'lum";
 
 const MODEL_CHIPS_LIMIT = 16;
+
+const UZ_MONTHS = [
+  'Yanvar', 'Fevral', 'Mart', 'Aprel', 'May', 'Iyun',
+  'Iyul', 'Avgust', 'Sentyabr', 'Oktyabr', 'Noyabr', 'Dekabr',
+];
+
+// Telefon olingan oy (YYYY-MM). Import qilinganlarda sana turli formatda bo'lishi mumkin.
+const getPhoneYearMonth = (p) => {
+  const raw = p.purchaseDate;
+  if (raw) {
+    if (raw?.toDate || raw instanceof Date) return getTashkentDateString(raw).slice(0, 7);
+    const str = String(raw).trim();
+    let m = str.match(/^(\d{4})[-/.](\d{1,2})/);
+    if (m) return `${m[1]}-${m[2].padStart(2, '0')}`;
+    m = str.match(/^\d{1,2}[./-](\d{1,2})[./-](\d{4})/);
+    if (m) return `${m[2]}-${m[1].padStart(2, '0')}`;
+  }
+  if (p.createdAt) return getTashkentDateString(p.createdAt).slice(0, 7);
+  return '';
+};
+
+const formatMonthLabel = (ym) => {
+  if (!ym || ym === 'all') return 'Barcha oylar';
+  const [y, m] = ym.split('-');
+  return `${UZ_MONTHS[parseInt(m, 10) - 1] || m} ${y}`;
+};
+
+const shiftMonth = (ym, delta) => {
+  const [y, m] = ym.split('-').map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+};
 
 const schema = z.object({
   brand: z.string().min(1, 'Brand tanlang'),
@@ -108,6 +141,8 @@ const PhonesPage = () => {
   const [filterCondition, setFilterCondition] = useState('');
   const [filterModel, setFilterModel] = useState('');
   const [showAllModels, setShowAllModels] = useState(false);
+  const [selectedMonth, setSelectedMonth] = useState('all');
+  const currentMonthStr = useMemo(() => getTashkentDateString().slice(0, 7), []);
 
   const {
     register, handleSubmit, reset, formState: { errors }, setValue, watch,
@@ -205,8 +240,45 @@ const PhonesPage = () => {
     const matchStatus = !filterStatus || p.status === filterStatus;
     const matchCondition = !filterCondition || p.condition === filterCondition;
     const matchArchived = showArchived ? p.isArchived === true : !p.isArchived;
-    return !p.isDeleted && matchSearch && matchBrand && matchStatus && matchCondition && matchArchived;
-  }), [phones, search, filterBrand, filterStatus, filterCondition, showArchived]);
+    const matchMonth = selectedMonth === 'all' || getPhoneYearMonth(p) === selectedMonth;
+    return !p.isDeleted && matchSearch && matchBrand && matchStatus && matchCondition && matchArchived && matchMonth;
+  }), [phones, search, filterBrand, filterStatus, filterCondition, showArchived, selectedMonth]);
+
+  // Oylar ro'yxati (har oyda nechta telefon olingani)
+  const monthCounts = useMemo(() => {
+    const counts = {};
+    phones.forEach((p) => {
+      if (p.isDeleted) return;
+      const ym = getPhoneYearMonth(p);
+      if (ym) counts[ym] = (counts[ym] || 0) + 1;
+    });
+    return counts;
+  }, [phones]);
+
+  const availableMonths = useMemo(() => {
+    const set = new Set(Object.keys(monthCounts));
+    set.add(currentMonthStr);
+    return Array.from(set).sort().reverse();
+  }, [monthCounts, currentMonthStr]);
+
+  // Tanlangan oyda olingan telefonlar (sotuvda + sotilgan)
+  const monthPurchaseStats = useMemo(() => {
+    if (selectedMonth === 'all') return null;
+    const stats = { total: 0, inStock: 0, sold: 0, totalUSD: 0 };
+    phones.forEach((p) => {
+      if (p.isDeleted || getPhoneYearMonth(p) !== selectedMonth) return;
+      stats.total += 1;
+      stats.totalUSD += p.purchasePriceUSD || 0;
+      if (p.isArchived) stats.sold += 1; else stats.inStock += 1;
+    });
+    return stats;
+  }, [phones, selectedMonth]);
+
+  const changeMonth = (ym) => {
+    setSelectedMonth(ym);
+    setFilterModel('');
+    setCurrentPage(1);
+  };
 
   // Modellar bo'yicha xulosa
   const modelSummary = useMemo(() => {
@@ -536,7 +608,11 @@ const PhonesPage = () => {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-dark-900 dark:text-white">Telefonlar</h1>
-          <p className="text-sm text-dark-400">{phones.length} ta telefon</p>
+          <p className="text-sm text-dark-400">
+            {selectedMonth === 'all'
+              ? `${phones.length} ta telefon`
+              : `${formatMonthLabel(selectedMonth)} oyida olingan: ${monthPurchaseStats?.total || 0} ta`}
+          </p>
         </div>
         <div className="flex items-center gap-2">
           <button
@@ -595,6 +671,73 @@ const PhonesPage = () => {
             </div>
           )}
         </div>
+      </div>
+
+      {/* Oylik filtr (telefon olingan oy bo'yicha) */}
+      <div className="card p-3 sm:p-4 space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-xs font-semibold text-dark-400 mr-1">Olingan oy:</span>
+            <button onClick={() => changeMonth('all')} className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                selectedMonth === 'all'
+                  ? 'bg-primary-600 text-white shadow-sm'
+                  : 'bg-dark-100 dark:bg-dark-700 hover:bg-dark-200 dark:hover:bg-dark-600 text-dark-700 dark:text-dark-300'
+              }`}>
+              Barchasi
+            </button>
+            <button onClick={() => changeMonth(currentMonthStr)} className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                selectedMonth === currentMonthStr
+                  ? 'bg-primary-600 text-white shadow-sm'
+                  : 'bg-dark-100 dark:bg-dark-700 hover:bg-dark-200 dark:hover:bg-dark-600 text-dark-700 dark:text-dark-300'
+              }`}>
+              Joriy oy ({formatMonthLabel(currentMonthStr)} · {monthCounts[currentMonthStr] || 0})
+            </button>
+            <button onClick={() => changeMonth(shiftMonth(currentMonthStr, -1))} className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+                selectedMonth === shiftMonth(currentMonthStr, -1)
+                  ? 'bg-primary-600 text-white shadow-sm'
+                  : 'bg-dark-100 dark:bg-dark-700 hover:bg-dark-200 dark:hover:bg-dark-600 text-dark-700 dark:text-dark-300'
+              }`}>
+              {formatMonthLabel(shiftMonth(currentMonthStr, -1))} · {monthCounts[shiftMonth(currentMonthStr, -1)] || 0}
+            </button>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => changeMonth(shiftMonth(selectedMonth === 'all' ? currentMonthStr : selectedMonth, -1))}
+              className="p-2 rounded-lg bg-dark-100 dark:bg-dark-700 hover:bg-dark-200 dark:hover:bg-dark-600 text-dark-700 dark:text-dark-200 transition-colors"
+              title="Oldingi oy"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+            <div className="relative flex items-center">
+              <Calendar className="absolute left-2.5 w-4 h-4 text-dark-400 pointer-events-none" />
+              <select
+                value={selectedMonth}
+                onChange={(e) => changeMonth(e.target.value)}
+                className="input py-1.5 pl-8 pr-8 text-xs font-medium bg-dark-50 dark:bg-dark-700 cursor-pointer min-w-[170px]"
+              >
+                <option value="all">Barcha oylar</option>
+                {availableMonths.map((ym) => (
+                  <option key={ym} value={ym}>{formatMonthLabel(ym)} ({monthCounts[ym] || 0} ta)</option>
+                ))}
+              </select>
+            </div>
+            <button
+              onClick={() => changeMonth(shiftMonth(selectedMonth === 'all' ? currentMonthStr : selectedMonth, 1))}
+              className="p-2 rounded-lg bg-dark-100 dark:bg-dark-700 hover:bg-dark-200 dark:hover:bg-dark-600 text-dark-700 dark:text-dark-200 transition-colors"
+              title="Keyingi oy"
+            >
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+        {monthPurchaseStats && (
+          <div className="flex flex-wrap gap-x-6 gap-y-1 text-xs text-dark-400 border-t border-dark-100 dark:border-dark-700 pt-2.5">
+            <span>{formatMonthLabel(selectedMonth)} oyida olingan: <b className="text-dark-900 dark:text-white">{monthPurchaseStats.total} ta</b></span>
+            <span>Sotuvda: <b className="text-green-600 dark:text-green-400">{monthPurchaseStats.inStock} ta</b></span>
+            <span>Sotilgan / arxivda: <b className="text-dark-700 dark:text-dark-200">{monthPurchaseStats.sold} ta</b></span>
+            <span>Jami xarid summasi: <b className="text-primary-600">{formatUSD(monthPurchaseStats.totalUSD)}</b></span>
+          </div>
+        )}
       </div>
 
       {/* Search & Filters */}

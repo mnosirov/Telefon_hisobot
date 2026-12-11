@@ -6,7 +6,7 @@ import { db } from '../firebase/config';
 import { formatUZS, formatUSD, formatCurrency, formatDate, getStatusBadge, getDebtStatusBadge, isOverdue, getTashkentDateString } from '../utils/helpers';
 import { useSettings } from '../contexts/SettingsContext';
 import { useAuth } from '../contexts/AuthContext';
-import { BarChart3, Download, FileText, TrendingUp, AlertTriangle, Package, Eye, Smartphone } from 'lucide-react';
+import { BarChart3, Download, FileText, TrendingUp, AlertTriangle, Package, Eye, Smartphone, Repeat } from 'lucide-react';
 import Modal from '../components/ui/Modal';
 import LoadingSpinner from '../components/ui/LoadingSpinner';
 import jsPDF from 'jspdf';
@@ -21,7 +21,34 @@ const TABS = [
   { id: 'debts', label: 'Qarzlar', icon: AlertTriangle },
   { id: 'expenses', label: 'Xarajatlar', icon: FileText },
   { id: 'profit', label: 'Foyda tahlili', icon: BarChart3 },
+  { id: 'buybacks', label: 'Qayta sotib olinganlar', icon: Repeat },
 ];
+
+// Narxni USD da olish (eski yozuvlarda faqat UZS bo'lishi mumkin)
+const toUSD = (usdVal, uzsVal, rate) => {
+  if (usdVal !== undefined && usdVal !== null && usdVal !== '') return Number(usdVal) || 0;
+  if (uzsVal) return Number(uzsVal) / (Number(rate) || 12700);
+  return 0;
+};
+
+const toMillis = (v) => {
+  if (!v) return 0;
+  if (v?.toMillis) return v.toMillis();
+  const t = new Date(v).getTime();
+  return isNaN(t) ? 0 : t;
+};
+const BUYBACK_STATES = {
+  inStock: { label: 'Sotuvda', badge: 'badge-yellow' },
+  resold: { label: 'Qayta sotilgan', badge: 'badge-green' },
+  returned: { label: 'Qayta sotuv qaytarilgan', badge: 'badge-red' },
+  reboughtAgain: { label: 'Yana qayta olingan', badge: 'badge-blue' },
+  other: { label: '', badge: 'badge-gray' },
+  unknown: { label: 'Telefon topilmadi', badge: 'badge-gray' },
+};
+
+const buybackStateLabel = (b) =>
+  b.state === 'other' ? (b.newPhone?.status || '—') : BUYBACK_STATES[b.state]?.label || '—';
+
 const ReportsPage = () => {
   const { userProfile } = useAuth();
   const { currency, exchangeRate } = useSettings();
@@ -29,7 +56,7 @@ const ReportsPage = () => {
   const [activeTab, setActiveTab] = useState('sales');
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState({
-    sales: [], inventory: [], debts: [], expenses: [], imports: [],
+    sales: [], inventory: [], debts: [], expenses: [], imports: [], buybacks: [],
   });
   const [detailModal, setDetailModal] = useState({ open: false, phone: null, loading: false });
   const [dateFrom, setDateFrom] = useState(
@@ -124,7 +151,113 @@ const ReportsPage = () => {
       const expenses = [];
       expSnap.forEach((d) => expenses.push({ id: d.id, ...d.data() }));
 
-      setData({ sales, inventory, debts, expenses, imports });
+      // ─── Qayta sotib olingan telefonlar ─────────────────────────────
+      // Asl sotuv: status = 'Qayta sotib olingan', buybackPriceUSD, boughtBackAt
+      // Omborga qaytgan telefon: isBuyback = true, parentSaleId = asl sotuv ID
+      const reboughtByParent = {};
+      Object.entries(phoneMap).forEach(([id, p]) => {
+        if (p.isBuyback && p.parentSaleId && !p.isDeleted) {
+          reboughtByParent[p.parentSaleId] = { id, ...p };
+        }
+      });
+
+      const bbSnap = await getDocs(
+        query(
+          collection(db, 'sales'),
+          where('shopId', '==', shopId),
+          where('status', '==', 'Qayta sotib olingan')
+        )
+      );
+      const bbCandidates = [];
+      bbSnap.forEach((d) => {
+        const sale = { id: d.id, ...d.data() };
+        const newPhone = reboughtByParent[sale.id] || null;
+        const bbDate = normalizeDateStr(sale.boughtBackAt)
+          || normalizeDateStr(newPhone?.purchaseDate)
+          || normalizeDateStr(newPhone?.createdAt);
+        if (bbDate && bbDate >= dateFrom && bbDate <= dateTo) {
+          bbCandidates.push({ sale, newPhone, bbDate });
+        }
+      });
+
+      // Qayta olingan telefonning keyingi (qayta) sotuvi
+      const newPhoneIds = bbCandidates.map((c) => c.newPhone?.id).filter(Boolean);
+      const resaleByPhone = {};
+      for (let i = 0; i < newPhoneIds.length; i += 30) {
+        const chunk = newPhoneIds.slice(i, i + 30);
+        const rsSnap = await getDocs(
+          query(
+            collection(db, 'sales'),
+            where('shopId', '==', shopId),
+            where('phoneId', 'in', chunk)
+          )
+        );
+        rsSnap.forEach((d) => {
+          const r = { id: d.id, ...d.data() };
+          const prev = resaleByPhone[r.phoneId];
+          if (!prev || toMillis(r.saleDate) > toMillis(prev.saleDate)) {
+            resaleByPhone[r.phoneId] = r;
+          }
+        });
+      }
+
+      const buybacks = bbCandidates.map(({ sale, newPhone, bbDate }) => {
+        const firstSale = toUSD(sale.salePriceUSD, sale.salePriceUZS, sale.usdRate);
+        const originalCost = toUSD(sale.purchasePriceUSD, sale.purchasePriceUZS, sale.usdRate);
+        const buybackPrice = toUSD(
+          sale.buybackPriceUSD ?? newPhone?.purchasePriceUSD,
+          sale.buybackPriceUZS ?? newPhone?.purchasePriceUZS,
+          newPhone?.usdRate || sale.usdRate
+        );
+        const firstProfit = firstSale - originalCost;
+        const kept = firstSale - buybackPrice;
+
+        const resale = newPhone ? resaleByPhone[newPhone.id] || null : null;
+        let state = 'unknown';
+        let resalePrice = 0;
+        let resaleProfit = 0;
+        if (resale) {
+          const rRate = resale.usdRate || exchangeRate || 12700;
+          resalePrice = toUSD(resale.salePriceUSD, resale.salePriceUZS, rRate);
+          if (resale.status === 'Qaytarilgan') {
+            state = 'returned';
+            const refund = resale.refundAmountUZS !== undefined || resale.refundAmountUSD !== undefined
+              ? toUSD(resale.refundAmountUSD, resale.refundAmountUZS, rRate)
+              : resalePrice;
+            resaleProfit = resalePrice - refund;
+          } else {
+            state = resale.status === 'Qayta sotib olingan' ? 'reboughtAgain' : 'resold';
+            const cost = toUSD(resale.purchasePriceUSD, resale.purchasePriceUZS, rRate) || buybackPrice;
+            resaleProfit = resalePrice - cost;
+          }
+        } else if (newPhone) {
+          state = newPhone.status === 'Sotuvda' ? 'inStock' : 'other';
+        }
+
+        return {
+          id: sale.id,
+          sale,
+          newPhone,
+          resale,
+          bbDate,
+          phoneName: sale.phoneName,
+          phoneImei: sale.phoneImei,
+          firstBuyer: sale.buyerName,
+          firstSaleDate: sale.saleDate,
+          firstSale,
+          originalCost,
+          firstProfit,
+          buybackPrice,
+          kept,
+          condition: newPhone?.condition || '',
+          state,
+          resalePrice,
+          resaleProfit,
+          totalProfit: firstProfit + resaleProfit,
+        };
+      }).sort((a, b) => (a.bbDate < b.bbDate ? 1 : a.bbDate > b.bbDate ? -1 : 0));
+
+      setData({ sales, inventory, debts, expenses, imports, buybacks });
     } catch (err) {
       console.error(err);
       toast.error('Hisobotni yuklashda xato. Indeks yaratilmagan bo\'lishi mumkin.');
@@ -213,6 +346,26 @@ const ReportsPage = () => {
         'Status': d.status,
         'Muddat': formatDate(d.dueDate),
       }));
+    } else if (activeTab === 'buybacks') {
+      rows = data.buybacks.map((b) => ({
+        'Telefon': b.phoneName,
+        'IMEI': b.phoneImei,
+        'Birinchi xaridor': b.firstBuyer || '',
+        'Birinchi sotuv sanasi': formatDate(b.firstSaleDate),
+        'Asl tannarx ($)': Number(b.originalCost.toFixed(2)),
+        'Birinchi sotuv narxi ($)': Number(b.firstSale.toFixed(2)),
+        'Qayta sotib olish sanasi': b.bbDate,
+        'Qayta sotib olish narxi ($)': Number(b.buybackPrice.toFixed(2)),
+        'Holati (qabulda)': b.condition,
+        "Mijozdan ushlab qolindi ($)": Number(b.kept.toFixed(2)),
+        'Hozirgi holat': buybackStateLabel(b),
+        'Qayta xaridor': b.resale?.buyerName || '',
+        'Qayta sotuv sanasi': b.resale ? formatDate(b.resale.saleDate) : '',
+        'Qayta sotuv narxi ($)': b.resale ? Number(b.resalePrice.toFixed(2)) : '',
+        'Birinchi sotuv foydasi ($)': Number(b.firstProfit.toFixed(2)),
+        'Qayta sotuv foydasi ($)': b.resale ? Number(b.resaleProfit.toFixed(2)) : '',
+        'Jami foyda ($)': Number(b.totalProfit.toFixed(2)),
+      }));
     } else {
       rows = data.expenses.map((e) => ({
         'Kategoriya': e.category,
@@ -260,6 +413,19 @@ const ReportsPage = () => {
         pdf.text(`${d.buyerName} | ${d.phoneName} | Jami: ${formatUZS(d.totalPrice)} | Qolgan: ${formatUZS(d.remainingDebt)} | Status: ${d.status}`, 14, y);
         y += 8;
         if (y > 280) { pdf.addPage(); y = 15; }
+      });
+    } else if (activeTab === 'buybacks') {
+      pdf.text(`Qayta sotib olingan telefonlar: ${buybackStats.count} ta | Qayta olish summasi: ${formatUSD(buybackStats.totalBuyback)} | Jami foyda: ${formatUSD(buybackStats.totalProfit)}`, 14, y);
+      y += 10;
+      data.buybacks.forEach((b) => {
+        pdf.text(`${b.phoneName} | IMEI: ${b.phoneImei || '-'}`, 14, y);
+        y += 6;
+        pdf.text(`  Sotildi: ${b.firstBuyer || '-'} ${formatDate(b.firstSaleDate)} ${formatUSD(b.firstSale)} | Qayta olindi: ${b.bbDate} ${formatUSD(b.buybackPrice)} | Ushlab qolindi: ${formatUSD(b.kept)}`, 14, y);
+        y += 6;
+        const resaleText = b.resale ? `${b.resale.buyerName || '-'} ${formatDate(b.resale.saleDate)} ${formatUSD(b.resalePrice)}` : '';
+        pdf.text(`  Holat: ${buybackStateLabel(b)} ${resaleText} | Jami foyda: ${formatUSD(b.totalProfit)}`, 14, y);
+        y += 9;
+        if (y > 275) { pdf.addPage(); y = 15; }
       });
     } else if (activeTab === 'expenses') {
       data.expenses.forEach((e) => {
@@ -353,6 +519,22 @@ const ReportsPage = () => {
   const totalKassa = totalCashIncome + creditPaymentsTotal - totalExpenses - totalImportsCost;
   const totalDebt = data.debts.filter((d) => d.status !== "To'liq to'langan" && d.status !== 'Qaytarilgan').reduce((a, d) => a + (currency === 'USD' ? (d.remainingDebtUSD || d.remainingDebt / (exchangeRate || 12700)) : (d.remainingDebt || 0)), 0);
   const netProfit = totalSalesProfit - totalExpenses;
+
+  const buybackStats = data.buybacks.reduce((acc, b) => {
+    acc.count += 1;
+    acc.totalBuyback += b.buybackPrice;
+    acc.totalKept += b.kept;
+    acc.totalProfit += b.totalProfit;
+    if (b.state === 'resold' || b.state === 'reboughtAgain') {
+      acc.resoldCount += 1;
+      acc.resaleProfit += b.resaleProfit;
+    }
+    if (b.state === 'inStock') {
+      acc.inStockCount += 1;
+      acc.inStockValue += b.buybackPrice;
+    }
+    return acc;
+  }, { count: 0, totalBuyback: 0, totalKept: 0, resoldCount: 0, resaleProfit: 0, inStockCount: 0, inStockValue: 0, totalProfit: 0 });
 
   return (
     <div className="space-y-5 animate-fade-in">
@@ -668,6 +850,124 @@ const ReportsPage = () => {
                   })}
                 </tbody>
               </table>
+            )}
+
+            {/* Buybacks Tab */}
+            {activeTab === 'buybacks' && (
+              <div>
+                <div className="p-4 bg-dark-50 dark:bg-dark-700/30 border-b border-dark-100 dark:border-dark-700 grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-4">
+                  <div>
+                    <p className="text-xs text-dark-400 font-medium">Qayta sotib olingan</p>
+                    <p className="text-lg font-bold text-dark-900 dark:text-white">{buybackStats.count} ta</p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-dark-400 font-medium">Qayta olishga to'langan</p>
+                    <p className="text-lg font-bold text-primary-600">{formatUSD(buybackStats.totalBuyback)}</p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-dark-400 font-medium">Mijozdan ushlab qolindi</p>
+                    <p className={`text-lg font-bold ${buybackStats.totalKept >= 0 ? 'text-emerald-600' : 'text-red-600'}`}>{formatUSD(buybackStats.totalKept)}</p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-dark-400 font-medium">Qayta sotilgan</p>
+                    <p className="text-lg font-bold text-dark-900 dark:text-white">
+                      {buybackStats.resoldCount} ta
+                      <span className={`text-sm ml-1 ${buybackStats.resaleProfit >= 0 ? 'text-emerald-600' : 'text-red-600'}`}>
+                        ({buybackStats.resaleProfit > 0 ? '+' : ''}{formatUSD(buybackStats.resaleProfit)})
+                      </span>
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-dark-400 font-medium">Hozir sotuvda</p>
+                    <p className="text-lg font-bold text-yellow-600">
+                      {buybackStats.inStockCount} ta
+                      <span className="text-sm ml-1 text-dark-400">({formatUSD(buybackStats.inStockValue)})</span>
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-xs text-dark-400 font-medium">Jami aylanma foydasi</p>
+                    <p className={`text-lg font-bold ${buybackStats.totalProfit >= 0 ? 'text-emerald-600' : 'text-red-600'}`}>{formatUSD(buybackStats.totalProfit)}</p>
+                  </div>
+                </div>
+                <p className="px-4 pt-3 text-xs text-dark-400">
+                  Davr qayta sotib olingan sana bo'yicha olinadi. Jami foyda = birinchi sotuv foydasi (sotuv − asl tannarx) + qayta sotuv foydasi (qayta sotuv − qayta olish narxi).
+                </p>
+                <table className="w-full">
+                  <thead className="bg-dark-50 dark:bg-dark-700/50">
+                    <tr>
+                      <th className="table-header">Telefon</th>
+                      <th className="table-header">Birinchi sotuv</th>
+                      <th className="table-header">Qayta sotib olish</th>
+                      <th className="table-header">Ushlab qolindi</th>
+                      <th className="table-header">Hozirgi holat</th>
+                      <th className="table-header">Qayta sotuv foydasi</th>
+                      <th className="table-header">Jami foyda</th>
+                      <th className="table-header"></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.buybacks.length === 0 ? (
+                      <tr><td colSpan={8} className="text-center py-8 text-dark-400">Bu davrda qayta sotib olingan telefon yo'q</td></tr>
+                    ) : data.buybacks.map((b) => (
+                      <tr key={b.id} className="table-row">
+                        <td className="table-cell">
+                          <p className="font-medium">{b.phoneName}</p>
+                          <p className="text-xs font-mono text-dark-400">{b.phoneImei}</p>
+                        </td>
+                        <td className="table-cell">
+                          <p className="font-semibold">{formatUSD(b.firstSale)}</p>
+                          <p className="text-xs text-dark-400">{b.firstBuyer || '—'} · {formatDate(b.firstSaleDate)}</p>
+                          <p className="text-[11px] text-dark-400">Tannarx: {formatUSD(b.originalCost)}</p>
+                        </td>
+                        <td className="table-cell">
+                          <p className="font-semibold text-primary-600">{formatUSD(b.buybackPrice)}</p>
+                          <p className="text-xs text-dark-400">{formatDate(b.bbDate)}</p>
+                          {b.condition && <p className="text-[11px] text-dark-400">{b.condition}</p>}
+                        </td>
+                        <td className={`table-cell font-semibold ${b.kept >= 0 ? 'text-emerald-500' : 'text-red-500'}`}>
+                          {formatUSD(b.kept)}
+                        </td>
+                        <td className="table-cell">
+                          <span className={`${BUYBACK_STATES[b.state]?.badge || 'badge-gray'} text-[10px]`}>{buybackStateLabel(b)}</span>
+                          {b.resale && (
+                            <p className="text-xs text-dark-400 mt-1">
+                              {b.resale.buyerName || '—'} · {formatDate(b.resale.saleDate)} · {formatUSD(b.resalePrice)}
+                            </p>
+                          )}
+                        </td>
+                        <td className={`table-cell font-semibold ${b.resaleProfit >= 0 ? 'text-emerald-500' : 'text-red-500'}`}>
+                          {b.resale ? `${b.resaleProfit > 0 ? '+' : ''}${formatUSD(b.resaleProfit)}` : '—'}
+                        </td>
+                        <td className={`table-cell font-bold ${b.totalProfit >= 0 ? 'text-emerald-500' : 'text-red-500'}`}>
+                          {b.totalProfit > 0 ? '+' : ''}{formatUSD(b.totalProfit)}
+                        </td>
+                        <td className="table-cell">
+                          {b.newPhone && (
+                            <button
+                              onClick={() => handleViewDetails(b.newPhone, 'phone')}
+                              className="p-1.5 rounded-lg hover:bg-dark-100 dark:hover:bg-dark-700 text-dark-500 transition-colors"
+                              title="Tafsilotlar"
+                            >
+                              <Eye className="w-4 h-4" />
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                    {data.buybacks.length > 0 && (
+                      <tr className="bg-dark-50 dark:bg-dark-700/50 font-bold">
+                        <td className="table-cell" colSpan={2}>JAMI:</td>
+                        <td className="table-cell text-primary-600">{formatUSD(buybackStats.totalBuyback)}</td>
+                        <td className="table-cell text-emerald-600">{formatUSD(buybackStats.totalKept)}</td>
+                        <td className="table-cell"></td>
+                        <td className="table-cell text-emerald-600">{formatUSD(buybackStats.resaleProfit)}</td>
+                        <td className="table-cell text-emerald-600">{formatUSD(buybackStats.totalProfit)}</td>
+                        <td className="table-cell"></td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
             )}
 
             {/* Profit Tab */}
